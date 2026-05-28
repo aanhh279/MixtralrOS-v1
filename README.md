@@ -21,7 +21,7 @@
 
 ## 📥 Tải về
 
-Vào trang **[Releases](https://github.com/aanhh279/MixtralrOS/releases)** để tải file `Mixtralr.iso` mới nhất.
+Vào trang **[Releases](https://github.com/aanhh279/MixtralrOS-v1/releases)** để tải file `Mixtralr.iso` mới nhất.
 
 ---
 
