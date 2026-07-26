@@ -214,6 +214,12 @@ sudo chmod +x \
     "$CHROOT/usr/share/mixtralr/desktop/desktop.py" \
     "$CHROOT/usr/share/mixtralr/desktop/splash.py" 2>/dev/null || true
 
+# ── Copy session file → xsessions (FIX: login loop) ──────────────
+echo "[*] Installing session file..."
+sudo mkdir -p "$CHROOT/usr/share/xsessions"
+sudo cp "$ROOT/configs/mixtralr.desktop" "$CHROOT/usr/share/xsessions/mixtralr.desktop"
+sudo chmod 0644 "$CHROOT/usr/share/xsessions/mixtralr.desktop"
+
 # ── Copy picture (wallpapers) ────────────────────────────────────
 echo "[*] Copying default wallpaper..."
 sudo mkdir -p "$CHROOT/usr/share/mixtralr/picture"
