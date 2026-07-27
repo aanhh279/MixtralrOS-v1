@@ -1,276 +1,278 @@
 #!/usr/bin/env python3
-"""Image Viewer – MixtralOS (zoom, fit, next/prev, info)"""
+"""Image Viewer – zoom, pan, rotate, slideshow, info"""
 import os
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QScrollArea, QFileDialog, QSizePolicy, QSlider, QFrame
+    QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
+    QLabel, QFileDialog, QScrollArea, QSizePolicy,
+    QSlider, QStatusBar, QFrame
 )
-from PyQt6.QtCore import Qt, QSize, QPoint
-from PyQt6.QtGui import QPixmap, QFont, QTransform, QWheelEvent, QKeyEvent
+from PyQt6.QtCore import Qt, QTimer, QPoint, QSize
+from PyQt6.QtGui import (
+    QPixmap, QPainter, QColor, QTransform,
+    QWheelEvent, QMouseEvent, QFont, QKeySequence
+)
 
-SUPPORTED = (".png",".jpg",".jpeg",".bmp",".webp",".gif",".tiff",".tif",".ico",".svg")
+SUPPORTED = ("*.png","*.jpg","*.jpeg","*.bmp","*.gif","*.webp",
+             "*.tiff","*.tif","*.ico","*.svg")
 
-
-class ZoomableLabel(QLabel):
-    """Label hỗ trợ zoom bằng mouse wheel và kéo bằng chuột"""
+class ImageCanvas(QWidget):
     def __init__(self):
         super().__init__()
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._pix_orig   = None
-        self._zoom       = 1.0
-        self._pan_start  = None
-        self.setMinimumSize(200, 200)
+        self._pixmap = None
+        self._zoom = 1.0
+        self._rotation = 0
+        self._pan = QPoint(0,0)
+        self._drag_start = None
+        self._drag_pan = None
+        self.setMinimumSize(200,200)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def set_pixmap(self, pix: QPixmap):
-        self._pix_orig = pix
-        self._zoom     = 1.0
-        self._apply_zoom()
-
-    def _apply_zoom(self):
-        if not self._pix_orig: return
-        w = int(self._pix_orig.width()  * self._zoom)
-        h = int(self._pix_orig.height() * self._zoom)
-        scaled = self._pix_orig.scaled(w, h,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation)
-        self.setPixmap(scaled)
-        self.resize(max(scaled.width(), self.parentWidget().width() if self.parentWidget() else 400),
-                    max(scaled.height(), self.parentWidget().height() if self.parentWidget() else 300))
-
-    def zoom_in(self):
-        if self._zoom < 8.0:
-            self._zoom = min(8.0, self._zoom * 1.25)
-            self._apply_zoom()
-
-    def zoom_out(self):
-        if self._zoom > 0.05:
-            self._zoom = max(0.05, self._zoom / 1.25)
-            self._apply_zoom()
+        self._pixmap = pix
+        self._zoom = 1.0
+        self._rotation = 0
+        self._pan = QPoint(0,0)
+        self.fit_to_window()
+        self.update()
 
     def fit_to_window(self):
-        if not self._pix_orig: return
-        parent = self.parentWidget()
-        if not parent: return
-        pw, ph = parent.width() - 20, parent.height() - 20
-        ratio = min(pw / max(self._pix_orig.width(),1),
-                    ph / max(self._pix_orig.height(),1))
-        self._zoom = ratio
-        self._apply_zoom()
+        if not self._pixmap: return
+        pw, ph = self._pixmap.width(), self._pixmap.height()
+        ww, wh = self.width() or 800, self.height() or 600
+        self._zoom = min(ww/pw, wh/ph, 1.0)
+        self._pan = QPoint(0,0)
+        self.update()
 
-    def reset_zoom(self):
-        self._zoom = 1.0
-        self._apply_zoom()
-
-    def get_zoom(self):
-        return self._zoom
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.fillRect(self.rect(), QColor("#0d1117"))
+        if not self._pixmap:
+            p.setPen(QColor("#484f58"))
+            p.setFont(QFont("DejaVu Sans",14))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                       "🖼  No image\n\nDrag & drop or open a file")
+            return
+        cx, cy = self.width()//2, self.height()//2
+        p.translate(cx + self._pan.x(), cy + self._pan.y())
+        p.rotate(self._rotation)
+        p.scale(self._zoom, self._zoom)
+        pw, ph = self._pixmap.width(), self._pixmap.height()
+        p.drawPixmap(-pw//2, -ph//2, self._pixmap)
 
     def wheelEvent(self, e: QWheelEvent):
         delta = e.angleDelta().y()
-        if delta > 0: self.zoom_in()
-        else:         self.zoom_out()
+        factor = 1.15 if delta > 0 else 1/1.15
+        self._zoom = max(0.05, min(self._zoom * factor, 50.0))
+        self.update()
 
-    def mousePressEvent(self, e):
+    def mousePressEvent(self, e: QMouseEvent):
         if e.button() == Qt.MouseButton.LeftButton:
-            self._pan_start = e.pos()
+            self._drag_start = e.pos()
+            self._drag_pan = QPoint(self._pan)
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
-    def mouseReleaseEvent(self, e):
-        self._pan_start = None
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
+    def mouseMoveEvent(self, e: QMouseEvent):
+        if self._drag_start:
+            delta = e.pos() - self._drag_start
+            self._pan = self._drag_pan + delta
+            self.update()
 
-    def mouseMoveEvent(self, e):
-        if self._pan_start:
-            delta = e.pos() - self._pan_start
-            self._pan_start = e.pos()
-            area = self.parentWidget()
-            if area:
-                sb_h = area.horizontalScrollBar()
-                sb_v = area.verticalScrollBar()
-                sb_h.setValue(sb_h.value() - delta.x())
-                sb_v.setValue(sb_v.value() - delta.y())
+    def mouseReleaseEvent(self, e):
+        self._drag_start = None
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def rotate_left(self):
+        self._rotation = (self._rotation - 90) % 360; self.update()
+
+    def rotate_right(self):
+        self._rotation = (self._rotation + 90) % 360; self.update()
+
+    def zoom_in(self):
+        self._zoom = min(self._zoom*1.25, 50); self.update()
+
+    def zoom_out(self):
+        self._zoom = max(self._zoom/1.25, 0.05); self.update()
+
+    def zoom_reset(self):
+        self._zoom=1.0; self._pan=QPoint(0,0); self.update()
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls(): e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        urls = e.mimeData().urls()
+        if urls:
+            path = urls[0].toLocalFile()
+            if os.path.isfile(path):
+                self.parent().load_image(path)
+
+    zoom_level = property(lambda self: self._zoom)
 
 
 class MixtralrImageViewer(QWidget):
-    def __init__(self, path=""):
+    def __init__(self, path=None):
         super().__init__()
         self.setWindowTitle("🖼  Image Viewer")
-        self.setMinimumSize(640, 480)
-        self._path      = ""
-        self._folder    = []
-        self._folder_idx = 0
+        self.setMinimumSize(800,560)
+        self.setAcceptDrops(True)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        self._files = []
+        self._idx = 0
+        self._slideshow_timer = QTimer()
+        self._slideshow_timer.timeout.connect(self._next)
 
-        # ── Toolbar ──────────────────────────────────────────────
-        tb = QWidget()
-        tb.setFixedHeight(40)
-        tb.setStyleSheet("background:#161b22; border-bottom:1px solid #30363d;")
-        tb_lay = QHBoxLayout(tb)
-        tb_lay.setContentsMargins(6, 4, 6, 4)
-        tb_lay.setSpacing(4)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0,0,0,0)
+        layout.setSpacing(0)
 
-        def btn(t, tip, slot, w=None):
-            b = QPushButton(t); b.setToolTip(tip)
-            b.setFixedHeight(28)
-            if w: b.setFixedWidth(w)
-            b.setFont(QFont("DejaVu Sans", 10))
-            b.clicked.connect(slot)
-            b.setStyleSheet(
-                "QPushButton{background:#21262d;color:#e6edf3;border:1px solid #30363d;"
-                "border-radius:4px;padding:2px 8px;}"
-                "QPushButton:hover{border-color:#58a6ff;color:#58a6ff;}"
-            )
+        # Toolbar
+        tb = QWidget(); tb.setFixedHeight(44)
+        tb.setObjectName("ImageToolbar")
+        tbl = QHBoxLayout(tb)
+        tbl.setContentsMargins(8,4,8,4); tbl.setSpacing(4)
+
+        def btn(text, tip, cb):
+            b = QPushButton(text)
+            b.setFixedSize(34,34); b.setToolTip(tip)
+            b.clicked.connect(cb)
             return b
 
-        tb_lay.addWidget(btn("📂 Open",      "Open image",       self._open))
-        sep = QFrame(); sep.setFrameShape(QFrame.Shape.VLine)
-        sep.setStyleSheet("background:#30363d;"); tb_lay.addWidget(sep)
-        tb_lay.addWidget(btn("◀",            "Previous image",   self._prev, 30))
-        tb_lay.addWidget(btn("▶",            "Next image",       self._next, 30))
-        sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.VLine)
-        sep2.setStyleSheet("background:#30363d;"); tb_lay.addWidget(sep2)
-        tb_lay.addWidget(btn("🔍+",          "Zoom in  (+)",     self._zoom_in,  40))
-        tb_lay.addWidget(btn("🔍-",          "Zoom out (-)",     self._zoom_out, 40))
-        tb_lay.addWidget(btn("⊞ Fit",        "Fit to window",    self._fit,      60))
-        tb_lay.addWidget(btn("1:1",          "Actual size",      self._actual,   40))
-        sep3 = QFrame(); sep3.setFrameShape(QFrame.Shape.VLine)
-        sep3.setStyleSheet("background:#30363d;"); tb_lay.addWidget(sep3)
-        tb_lay.addWidget(btn("↺",            "Rotate left",      self._rot_left,  32))
-        tb_lay.addWidget(btn("↻",            "Rotate right",     self._rot_right, 32))
+        tbl.addWidget(btn("📂","Open file",self._open))
+        tbl.addWidget(QFrame())
+        tbl.addWidget(btn("←","Previous [←]",self._prev))
+        tbl.addWidget(btn("→","Next [→]",self._next))
+        tbl.addWidget(QFrame())
+        tbl.addWidget(btn("↺","Rotate left",self.canvas.rotate_left if hasattr(self,'canvas') else lambda:None))
+        tbl.addWidget(btn("↻","Rotate right",lambda:None))
+        tbl.addWidget(QFrame())
+        tbl.addWidget(btn("🔍+","Zoom in",lambda:None))
+        tbl.addWidget(btn("🔍-","Zoom out",lambda:None))
+        tbl.addWidget(btn("⊡","Fit to window",lambda:None))
+        tbl.addWidget(btn("1:1","Actual size",lambda:None))
+        tbl.addWidget(QFrame())
+        self.btn_ss = btn("▶","Slideshow",self._toggle_slideshow)
+        tbl.addWidget(self.btn_ss)
+        tbl.addStretch()
+        self.info_lbl = QLabel("")
+        self.info_lbl.setStyleSheet("color:#8b949e; font-size:11px;")
+        tbl.addWidget(self.info_lbl)
+        layout.addWidget(tb)
 
-        tb_lay.addStretch()
-        self._info_lbl = QLabel("")
-        self._info_lbl.setFont(QFont("DejaVu Sans", 9))
-        self._info_lbl.setStyleSheet("color:#8b949e;")
-        tb_lay.addWidget(self._info_lbl)
-        root.addWidget(tb)
+        sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
+        layout.addWidget(sep)
 
-        # ── Scroll area with image ────────────────────────────────
-        self._scroll = QScrollArea()
-        self._scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._scroll.setStyleSheet("background:#0d1117; border:none;")
-        self._scroll.setWidgetResizable(False)
+        # Canvas
+        self.canvas = ImageCanvas()
+        layout.addWidget(self.canvas, 1)
 
-        self._img_lbl = ZoomableLabel()
-        self._scroll.setWidget(self._img_lbl)
-        root.addWidget(self._scroll, stretch=1)
+        # Re-bind buttons now canvas exists
+        buttons_data = [
+            ("📂","Open file",self._open),
+            (None,None,None),
+            ("←","Previous",self._prev),("→","Next",self._next),
+            (None,None,None),
+            ("↺","Rotate left",self.canvas.rotate_left),
+            ("↻","Rotate right",self.canvas.rotate_right),
+            (None,None,None),
+            ("🔍+","Zoom in",self.canvas.zoom_in),
+            ("🔍-","Zoom out",self.canvas.zoom_out),
+            ("⊡","Fit to window",self.canvas.fit_to_window),
+            ("1:1","Actual size",self.canvas.zoom_reset),
+            (None,None,None),
+        ]
+        # Rebuild toolbar properly
+        for i in reversed(range(tbl.count())): tbl.itemAt(i).widget() and tbl.itemAt(i).widget().deleteLater() if tbl.itemAt(i).widget() else None
+        while tbl.count(): tbl.takeAt(0)
+        for text, tip, cb in buttons_data:
+            if text is None:
+                f=QFrame();f.setFrameShape(QFrame.Shape.VLine);f.setFixedWidth(1)
+                tbl.addWidget(f)
+            else:
+                b=QPushButton(text);b.setFixedSize(34,34);b.setToolTip(tip)
+                b.clicked.connect(cb);tbl.addWidget(b)
+        self.btn_ss = QPushButton("▶")
+        self.btn_ss.setFixedSize(34,34); self.btn_ss.setToolTip("Slideshow")
+        self.btn_ss.clicked.connect(self._toggle_slideshow)
+        tbl.addWidget(self.btn_ss)
+        tbl.addStretch()
+        self.info_lbl = QLabel("")
+        self.info_lbl.setStyleSheet("color:#8b949e; font-size:11px;")
+        tbl.addWidget(self.info_lbl)
 
-        # ── Status bar ────────────────────────────────────────────
-        self._status = QLabel("Open an image to begin")
-        self._status.setFixedHeight(20)
-        self._status.setStyleSheet(
-            "background:#0d1117; color:#8b949e; padding:2px 10px; font-size:10px;"
-            "border-top:1px solid #30363d;"
-        )
-        root.addWidget(self._status)
-
-        self._rotation = 0
+        # Status bar
+        self.status = QLabel("  Open an image to begin")
+        self.status.setFixedHeight(22)
+        self.status.setStyleSheet("color:#8b949e;font-size:11px;padding-left:8px;")
+        layout.addWidget(self.status)
 
         if path and os.path.isfile(path):
-            self._load(path)
+            self.load_image(path)
 
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-
-    # ── Load & navigation ─────────────────────────────────────────
-    def _open(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Open Image",
-            os.path.dirname(self._path) if self._path else os.path.expanduser("~"),
-            f"Images (*{' *'.join(SUPPORTED)})"
-        )
-        if path:
-            self._load(path)
-
-    def _load(self, path):
+    def load_image(self, path):
         pix = QPixmap(path)
         if pix.isNull():
-            self._status.setText(f"❌ Cannot open: {path}")
+            self.status.setText(f"  ❌ Cannot load: {path}")
             return
-        self._path     = path
-        self._rotation = 0
-        self._pix_orig = pix
-        self._img_lbl.set_pixmap(pix)
-        self._img_lbl.fit_to_window()
-        self._scan_folder(path)
-        self._update_status()
-
-    def _scan_folder(self, path):
+        self.canvas.set_pixmap(pix)
+        self.setWindowTitle(f"🖼  {os.path.basename(path)}")
+        size = os.path.getsize(path)
+        self.info_lbl.setText(
+            f"{pix.width()}×{pix.height()}  |  "
+            f"{size//1024}KB  |  "
+            f"{os.path.basename(path)}")
+        self.status.setText(f"  {path}")
+        # Load adjacent files for prev/next
         folder = os.path.dirname(path)
+        exts = {".png",".jpg",".jpeg",".bmp",".gif",".webp",".tiff",".tif",".ico"}
         try:
-            files = sorted([
-                os.path.join(folder, f) for f in os.listdir(folder)
-                if os.path.splitext(f)[1].lower() in SUPPORTED
+            self._files = sorted([
+                os.path.join(folder,f) for f in os.listdir(folder)
+                if os.path.splitext(f)[1].lower() in exts
             ])
-        except OSError:
-            files = [path]
-        self._folder = files
-        self._folder_idx = files.index(path) if path in files else 0
+            self._idx = self._files.index(path) if path in self._files else 0
+        except Exception:
+            self._files = [path]; self._idx = 0
+
+    def _open(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,"Open Image","",
+            "Images (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tiff *.ico)")
+        if path: self.load_image(path)
 
     def _prev(self):
-        if not self._folder: return
-        self._folder_idx = (self._folder_idx - 1) % len(self._folder)
-        self._load(self._folder[self._folder_idx])
+        if self._files:
+            self._idx = (self._idx-1) % len(self._files)
+            self.load_image(self._files[self._idx])
 
     def _next(self):
-        if not self._folder: return
-        self._folder_idx = (self._folder_idx + 1) % len(self._folder)
-        self._load(self._folder[self._folder_idx])
+        if self._files:
+            self._idx = (self._idx+1) % len(self._files)
+            self.load_image(self._files[self._idx])
 
-    # ── Zoom & rotate ─────────────────────────────────────────────
-    def _zoom_in(self):  self._img_lbl.zoom_in();       self._update_zoom()
-    def _zoom_out(self): self._img_lbl.zoom_out();      self._update_zoom()
-    def _fit(self):      self._img_lbl.fit_to_window(); self._update_zoom()
-    def _actual(self):   self._img_lbl.reset_zoom();    self._update_zoom()
+    def _toggle_slideshow(self):
+        if self._slideshow_timer.isActive():
+            self._slideshow_timer.stop()
+            self.btn_ss.setText("▶")
+        else:
+            self._slideshow_timer.start(3000)
+            self.btn_ss.setText("⏸")
 
-    def _rot_left(self):
-        self._rotation = (self._rotation - 90) % 360
-        self._apply_rotation()
-
-    def _rot_right(self):
-        self._rotation = (self._rotation + 90) % 360
-        self._apply_rotation()
-
-    def _apply_rotation(self):
-        if not hasattr(self, "_pix_orig"): return
-        t = QTransform().rotate(self._rotation)
-        rotated = self._pix_orig.transformed(t, Qt.TransformationMode.SmoothTransformation)
-        self._img_lbl.set_pixmap(rotated)
-        self._img_lbl.fit_to_window()
-        self._update_zoom()
-
-    def _update_zoom(self):
-        z = self._img_lbl.get_zoom()
-        self._info_lbl.setText(f"{z*100:.0f}%")
-
-    def _update_status(self):
-        if not self._path: return
-        pix = self._img_lbl._pix_orig
-        if not pix: return
-        try:
-            size_kb = os.path.getsize(self._path) // 1024
-        except OSError:
-            size_kb = 0
-        idx = self._folder_idx + 1
-        total = len(self._folder)
-        name = os.path.basename(self._path)
-        self._status.setText(
-            f"{name}  |  {pix.width()}×{pix.height()} px  |  {size_kb} KB  "
-            f"|  {idx}/{total} in folder"
-        )
-        self.setWindowTitle(f"🖼  {name}")
-        self._info_lbl.setText(f"{self._img_lbl.get_zoom()*100:.0f}%")
-
-    # ── Keyboard shortcuts ────────────────────────────────────────
-    def keyPressEvent(self, e: QKeyEvent):
-        key = e.key()
-        if key in (Qt.Key.Key_Right, Qt.Key.Key_Space): self._next()
-        elif key == Qt.Key.Key_Left:                    self._prev()
-        elif key == Qt.Key.Key_Plus:                    self._zoom_in()
-        elif key == Qt.Key.Key_Minus:                   self._zoom_out()
-        elif key == Qt.Key.Key_F:                       self._fit()
-        elif key == Qt.Key.Key_1:                       self._actual()
+    def keyPressEvent(self, e):
+        k = e.key()
+        if k == Qt.Key.Key_Left:  self._prev()
+        elif k == Qt.Key.Key_Right: self._next()
+        elif k == Qt.Key.Key_Plus or k == Qt.Key.Key_Equal: self.canvas.zoom_in()
+        elif k == Qt.Key.Key_Minus: self.canvas.zoom_out()
+        elif k == Qt.Key.Key_0: self.canvas.zoom_reset()
+        elif k == Qt.Key.Key_F: self.canvas.fit_to_window()
         else: super().keyPressEvent(e)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls(): e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        urls = e.mimeData().urls()
+        if urls: self.load_image(urls[0].toLocalFile())

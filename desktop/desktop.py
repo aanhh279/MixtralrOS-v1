@@ -37,6 +37,11 @@ CONFIG_PATH = os.path.expanduser("~/.config/mixtralr/config.json")
 # ── Default wallpaper resolution ─────────────────────────────────
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _DEFAULT_WALLPAPER_CANDIDATES = [
+    # animon.png ưu tiên trước
+    "/usr/share/mixtralr/picture/animon.png",
+    os.path.normpath(os.path.join(_SCRIPT_DIR, "..", "image", "animon.png")),
+    os.path.normpath(os.path.join(_SCRIPT_DIR, "..", "picture", "animon.png")),
+    # fallback cũ
     "/usr/share/mixtralr/picture/mixtralr-ui-d.png",
     os.path.normpath(os.path.join(_SCRIPT_DIR, "..", "picture", "mixtralr-ui-d.png")),
 ]

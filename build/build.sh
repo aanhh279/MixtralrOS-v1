@@ -187,69 +187,156 @@ rm -f /etc/X11/xorg.conf
 # Script wrapper để fallback driver nếu cần
 cat > /usr/bin/start-mixtralr-session << 'SESS'
 #!/usr/bin/env bash
+# ══════════════════════════════════════════════════════
+#  MixtralOS Session Launcher – Full Debug on Crash
+# ══════════════════════════════════════════════════════
 LOG=/tmp/mixtralr-session.log
-exec >> "$LOG" 2>&1
-echo "=== $(date) session start ==="
+ERR=/tmp/mixtralr-desktop.log
 
+# Tất cả output vào log VÀ console
+exec > >(tee -a "$LOG") 2>&1
+echo "=== $(date '+%F %T') MixtralOS session start ==="
+
+# ── Biến môi trường ───────────────────────────────────
 export DISPLAY="${DISPLAY:-:0}"
 export QT_QPA_PLATFORM=xcb
 export QT_QPA_PLATFORMTHEME=
 export XDG_CURRENT_DESKTOP=Mixtralr
-export QDG_SESSION_TYPE=x11
+export XDG_SESSION_TYPE=x11
 export QT_SCALE_FACTOR=1
 export QT_AUTO_SCREEN_SCALE_FACTOR=0
 export LANG=en_US.UTF-8
 export PYTHONPATH="/usr/share/mixtralr/desktop"
+export PYTHONUNBUFFERED=1
 
 UID_VAL="$(id -u)"
 export XDG_RUNTIME_DIR="/run/user/${UID_VAL}"
 mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 
-# Chờ X sẵn sàng tối đa 30s
-echo "[*] Waiting for X..."
+# ── Hàm hiện lỗi tức thì lên màn hình ───────────────
+show_error() {
+    local TITLE="$1"
+    local MSG="$2"
+    echo "[ERROR] $TITLE"
+    echo "$MSG"
+    # Hiện xterm đỏ với nội dung lỗi đầy đủ
+    if command -v xterm >/dev/null 2>&1; then
+        xterm -fg red -bg black -fs 12 \
+              -title "MixtralOS ERROR – $TITLE" \
+              -e bash -c "
+echo '╔══════════════════════════════════════════╗'
+echo '║  MixtralOS – LỖI KHỞI ĐỘNG              ║'
+echo '╚══════════════════════════════════════════╝'
+echo ''
+echo 'MỤC: $TITLE'
+echo '──────────────────────────────────────────'
+echo '$MSG'
+echo ''
+echo '══ LOG ĐẦY ĐỦ: $LOG ══'
+echo ''
+cat '$LOG'
+echo ''
+echo '══ LỖI PYTHON: $ERR ══'
+echo ''
+cat '$ERR' 2>/dev/null
+echo ''
+echo 'Nhấn ENTER để mở shell debug...'
+read
+exec bash
+" &
+    fi
+}
+
+# ── Chờ X server sẵn sàng ────────────────────────────
+echo "[*] Waiting for X server on $DISPLAY..."
+X_READY=0
 for i in $(seq 1 30); do
-    xdpyinfo -display "$DISPLAY" >/dev/null 2>&1 && break
+    if xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
+        X_READY=1
+        echo "[✓] X ready after ${i}s"
+        break
+    fi
     sleep 1
 done
 
-if ! xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
-    echo "[ERROR] X server not ready after 30s — trying fbdev fallback"
-    # Thử khởi động lại X với fbdev
-    Xorg :0 vt1 -keeptty -novtswitch \
-        -config /dev/stdin << 'XFBDEV'
+if [ "$X_READY" -eq 0 ]; then
+    echo "[!] X not ready — trying fbdev Xorg fallback..."
+    cat > /tmp/xorg-fbdev.conf << 'XEOF'
 Section "Device"
-    Identifier "fbdev"
-    Driver "fbdev"
+    Identifier "fbdev-card"
+    Driver     "fbdev"
+    Option     "fbdev" "/dev/fb0"
 EndSection
-XFBDEV
-    sleep 3
+Section "Screen"
+    Identifier "fbdev-screen"
+    Device     "fbdev-card"
+    DefaultDepth 24
+EndSection
+Section "Monitor"
+    Identifier "fbdev-monitor"
+EndSection
+XEOF
+    Xorg :0 vt1 -keeptty -novtswitch -config /tmp/xorg-fbdev.conf &
+    sleep 5
+    if ! xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
+        show_error "X Server Fail" \
+"Xorg không khởi động được.
+Driver vesa và fbdev đều thất bại.
+Xem: /var/log/Xorg.0.log
+
+$(tail -30 /var/log/Xorg.0.log 2>/dev/null)"
+        # Fallback: TTY shell
+        exec bash
+    fi
 fi
 
+# ── Nền desktop ───────────────────────────────────────
 xsetroot -solid '#080b14' 2>/dev/null || true
 
-# dbus session
+# ── dbus ──────────────────────────────────────────────
 if command -v dbus-launch >/dev/null 2>&1; then
     eval "$(dbus-launch --sh-syntax 2>/dev/null)" || true
 fi
-echo "[*] DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
 
-# Bootstrap user dirs
+# ── Bootstrap user dirs ───────────────────────────────
 /usr/bin/mixtralr-user-bootstrap 2>/dev/null || true
 
-# Launch desktop
-cd /usr/share/mixtralr/desktop
-echo "[*] Starting splash..."
-python3 splash.py
-EXIT_CODE=$?
-echo "[*] splash exited: $EXIT_CODE"
-
-# Fallback nếu splash crash
-if [ "$EXIT_CODE" -ne 0 ]; then
-    echo "[!] Fallback: launching desktop.py directly"
-    python3 desktop.py
+# ── Kiểm tra Python + PyQt6 ──────────────────────────
+echo "[*] Checking Python environment..."
+if ! python3 -c "import PyQt6.QtWidgets" 2>>"$ERR"; then
+    show_error "PyQt6 không tìm thấy" \
+"python3-pyqt6 chưa được cài hoặc bị lỗi.
+$(python3 -c 'import PyQt6' 2>&1)"
+    exec bash
 fi
-echo "=== session end ==="
+
+# ── Launch desktop ────────────────────────────────────
+cd /usr/share/mixtralr/desktop
+echo "[*] Launching splash.py..."
+python3 -u splash.py >> "$ERR" 2>&1
+EXIT_CODE=$?
+echo "[*] splash.py exited with code: $EXIT_CODE"
+
+if [ "$EXIT_CODE" -ne 0 ]; then
+    echo "[!] splash.py crashed — trying desktop.py..."
+    python3 -u desktop.py >> "$ERR" 2>&1
+    EXIT_CODE2=$?
+    echo "[*] desktop.py exited with code: $EXIT_CODE2"
+
+    if [ "$EXIT_CODE2" -ne 0 ]; then
+        show_error "Desktop Crash" \
+"splash.py exit=$EXIT_CODE
+desktop.py exit=$EXIT_CODE2
+
+$(tail -40 $ERR)"
+        # Mở xterm shell debug, không để màn hình đen
+        exec xterm -fg white -bg black -fs 11 \
+                   -title "MixtralOS Debug Shell" \
+                   -e bash 2>/dev/null || exec bash
+    fi
+fi
+echo "=== $(date '+%F %T') session end ==="
 SESS
 chmod 0755 /usr/bin/start-mixtralr-session
 
@@ -290,23 +377,43 @@ sudo chmod +x \
     "$CHROOT/usr/share/mixtralr/desktop/desktop.py" \
     "$CHROOT/usr/share/mixtralr/desktop/splash.py" 2>/dev/null || true
 
-# ── Copy picture (wallpapers) ────────────────────────────────────
-echo "[*] Copying default wallpaper..."
+# ── Copy wallpapers ───────────────────────────────────────────────
+echo "[*] Copying wallpapers..."
 sudo mkdir -p "$CHROOT/usr/share/mixtralr/picture"
+
+# Copy thư mục picture/ cũ nếu có
 if [ -d "$ROOT/picture" ]; then
     sudo rsync -a "$ROOT/picture/" "$CHROOT/usr/share/mixtralr/picture/"
-else
-    echo "[!] Thư mục picture/ không tồn tại, bỏ qua."
 fi
 
-# Bảo vệ ảnh mặc định
+# Copy animon.png từ image/ → wallpaper mặc định
+if [ -f "$ROOT/image/animon.png" ]; then
+    sudo cp "$ROOT/image/animon.png" "$CHROOT/usr/share/mixtralr/picture/animon.png"
+    sudo chown root:root "$CHROOT/usr/share/mixtralr/picture/animon.png"
+    sudo chmod 0444    "$CHROOT/usr/share/mixtralr/picture/animon.png"
+    echo "[✓] animon.png → /usr/share/mixtralr/picture/ (protected)"
+else
+    echo "[!] image/animon.png không tìm thấy!"
+fi
+
+# Set animon.png làm wallpaper mặc định trong config
+sudo mkdir -p "$CHROOT/home/mixtralr/.config/mixtralr"
+sudo tee "$CHROOT/home/mixtralr/.config/mixtralr/config.json" > /dev/null << 'WCFG'
+{
+    "theme": "neon-dark",
+    "wallpaper": "/usr/share/mixtralr/picture/animon.png",
+    "volume": 75,
+    "username": "mixtralr"
+}
+WCFG
+sudo chown -R mixtralr:mixtralr "$CHROOT/home/mixtralr/.config"
+echo "[✓] Default wallpaper set → animon.png"
+
+# Bảo vệ wallpaper cũ nếu còn
 DEFAULT_WP="$CHROOT/usr/share/mixtralr/picture/mixtralr-ui-d.png"
 if [ -f "$DEFAULT_WP" ]; then
     sudo chown root:root "$DEFAULT_WP"
     sudo chmod 0444 "$DEFAULT_WP"
-    echo "[✓] mixtralr-ui-d.png → protected (0444, root:root)"
-else
-    echo "[!] mixtralr-ui-d.png không tìm thấy trong picture/ – cần thêm file ảnh!"
 fi
 
 # (Plymouth không dùng nữa — đã thay bằng quiet kernel params)
@@ -374,57 +481,70 @@ echo "[*] Creating GRUB config..."
 mkdir -p "$IMAGE/boot/grub"
 
 cat > "$IMAGE/boot/grub/grub.cfg" << 'EOF'
-# MixtralOS GRUB config – Universal (BIOS+UEFI, VirtualBox/VMware/bare metal)
-set timeout=8
+# ══════════════════════════════════════════════════════
+#  MixtralOS GRUB – Universal + Full Debug on Error
+# ══════════════════════════════════════════════════════
+set timeout=10
 set default=0
-
-# Dùng text mode – tránh conflict gfxpayload vs nomodeset trong VM
 set gfxpayload=text
 terminal_output console
-terminal_input console
-
+terminal_input  console
 set menu_color_normal=cyan/black
 set menu_color_highlight=black/cyan
 
-# ── Entry 1: VirtualBox / VMware (mặc định) ───────────────────────
+# ── 1. VirtualBox / VMware (mặc định) ────────────────
 menuentry "MixtralOS  [VirtualBox / VMware]" {
     linux /vmlinuz boot=live \
-          quiet loglevel=0 \
-          nomodeset \
-          vga=792 \
+          quiet loglevel=1 \
+          nomodeset vga=792 \
           rd.systemd.show_status=false \
           rd.udev.log_level=0 \
           vt.global_cursor_default=0 \
           fsck.mode=skip \
-          net.ifnames=0 biosdevname=0 \
-          systemd.show_status=false
+          net.ifnames=0 biosdevname=0
     initrd /initrd
 }
 
-# ── Entry 2: Máy thật có GPU Intel/AMD ───────────────────────────
+# ── 2. Máy thật Intel/AMD GPU ────────────────────────
 menuentry "MixtralOS  [Bare Metal – Intel/AMD GPU]" {
     linux /vmlinuz boot=live \
-          quiet loglevel=0 \
+          quiet loglevel=1 \
           vt.global_cursor_default=0 \
           fsck.mode=skip \
           net.ifnames=0 biosdevname=0
     initrd /initrd
 }
 
-# ── Entry 3: Safe Mode (FIX: thêm boot=live bị thiếu) ────────────
-menuentry "MixtralOS  [Safe Mode – 800x600 VESA]" {
+# ── 3. Safe Mode VESA 800x600 ────────────────────────
+menuentry "MixtralOS  [Safe Mode – VESA 800x600]" {
     linux /vmlinuz boot=live \
           nomodeset vga=788 \
           loglevel=3 \
-          systemd.unit=multi-user.target \
           net.ifnames=0 biosdevname=0
     initrd /initrd
 }
 
-# ── Entry 4: Recovery Shell ───────────────────────────────────────
+# ── 4. DEBUG MODE – hiện toàn bộ lỗi kernel+boot ────
+menuentry "MixtralOS  [DEBUG – Full Log on Screen]" {
+    linux /vmlinuz boot=live \
+          nomodeset vga=788 \
+          loglevel=7 \
+          systemd.log_level=debug \
+          systemd.log_target=console \
+          rd.systemd.show_status=true \
+          rd.udev.log_level=info \
+          ignore_loglevel \
+          earlyprintk=vga,keep \
+          net.ifnames=0 biosdevname=0
+    initrd /initrd
+}
+
+# ── 5. Recovery Shell (root) ─────────────────────────
 menuentry "MixtralOS  [Recovery Shell]" {
     linux /vmlinuz boot=live \
-          nomodeset loglevel=3 \
+          nomodeset loglevel=7 \
+          ignore_loglevel \
+          earlyprintk=vga,keep \
           systemd.unit=rescue.target \
           net.ifnames=0 biosdevname=0
     initrd /initrd
