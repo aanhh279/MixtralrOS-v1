@@ -248,8 +248,9 @@ class SplashScreen(QWidget):
     def _open_desktop(self):
         from desktop import DesktopShell
         self._desktop = DesktopShell()
-        self._desktop.show()
-        self.hide()  # hide thay close: tránh lastWindowClosed → app quit sớm
+        self._desktop.showFullScreen()   # show fullscreen trước
+        QApplication.processEvents()     # đảm bảo Qt vẽ desktop ngay
+        self.hide()                      # sau đó mới hide splash
 
     def paintEvent(self, e):
         # Vẽ scan-line effect nhẹ lên trên background

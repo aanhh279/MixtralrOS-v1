@@ -3,4 +3,3 @@ Name=Mixtralr Desktop
 Comment=Mixtralr OS Session
 Exec=/usr/bin/start-mixtralr-session
 Type=Application
-DesktopNames=Mixtralr

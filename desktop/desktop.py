@@ -20,13 +20,17 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QColor, QPixmap, QPainter, QKeySequence
 
-from taskbar       import Taskbar
-from launcher      import Launcher
-from notifications import NotificationCenter
-from windows       import WindowManager
-from desktop_icons import DesktopIconGrid
-from action_center import ActionCenter
-from lockscreen    import LockScreen
+# Lazy imports — load sau khi QApplication đã chạy để tránh block UI
+def _lazy_imports():
+    global Taskbar, Launcher, NotificationCenter
+    global WindowManager, DesktopIconGrid, ActionCenter, LockScreen
+    from taskbar       import Taskbar
+    from launcher      import Launcher
+    from notifications import NotificationCenter
+    from windows       import WindowManager
+    from desktop_icons import DesktopIconGrid
+    from action_center import ActionCenter
+    from lockscreen    import LockScreen
 
 CONFIG_PATH = os.path.expanduser("~/.config/mixtralr/config.json")
 
@@ -124,6 +128,9 @@ class DesktopCanvas(QWidget):
 class DesktopShell(QMainWindow):
     def __init__(self):
         super().__init__()
+        # Load tất cả module con ngay khi có QApplication rồi
+        _lazy_imports()
+
         self.setWindowTitle("Mixtralr Desktop")
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
 

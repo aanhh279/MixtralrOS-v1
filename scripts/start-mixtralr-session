@@ -29,6 +29,19 @@ xdpyinfo -display "$DISPLAY" >/dev/null 2>&1 || export QT_QPA_PLATFORM=offscreen
 xsetroot -solid '#080b14' 2>/dev/null || true
 
 
-# Launch desktop with dbus (nm-applet started inside dbus session)
-exec dbus-launch --exit-with-session \
-    bash -c 'nm-applet 2>/dev/null & exec python3 /usr/share/mixtralr/desktop/splash.py'
+# Khởi động dbus session nếu có, không bắt buộc
+if command -v dbus-launch >/dev/null 2>&1; then
+    eval "$(dbus-launch --sh-syntax)" 2>/dev/null || true
+fi
+
+# nm-applet chạy nền (không bắt buộc)
+nm-applet 2>/dev/null &
+
+# Launch desktop — không dùng exec để session không chết nếu splash crash
+python3 /usr/share/mixtralr/desktop/splash.py
+EXIT_CODE=$?
+
+# Nếu splash crash thì fallback thẳng vào desktop
+if [ $EXIT_CODE -ne 0 ]; then
+    python3 /usr/share/mixtralr/desktop/desktop.py
+fi

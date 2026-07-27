@@ -90,11 +90,12 @@ export DEBIAN_FRONTEND=noninteractive
 $APT update -qq
 
 # Cài đầy đủ drivers VGA để không bị màn hình đen
-# FIX #2: bỏ libgles2-mesa (không tồn tại trong bookworm, đã có libgles2 bên dưới)
 $APT install -y \
-    linux-image-amd64 live-boot systemd-sysv \
+    linux-image-amd64 \
+    live-boot live-config live-config-systemd \
+    systemd-sysv \
     sudo locales \
-    xserver-xorg xinit \
+    xserver-xorg xinit xauth \
     xserver-xorg-video-vesa \
     xserver-xorg-video-fbdev \
     xserver-xorg-video-all \
@@ -104,14 +105,14 @@ $APT install -y \
     openbox \
     dbus-x11 xterm \
     x11-xserver-utils \
-    network-manager network-manager-gnome \
+    network-manager \
     python3 python3-pyqt6 \
-    python3-psutil \
-    plymouth plymouth-themes \
+    python3-psutil python3-dbus \
     fonts-dejavu fonts-noto-color-emoji \
     ca-certificates curl wget nano \
     xdg-utils xdotool wmctrl \
-    pciutils usbutils
+    pciutils usbutils \
+    alsa-utils
 
 # Locale
 sed -i 's/# en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
@@ -135,32 +136,70 @@ ExecStart=
 ExecStart=-/sbin/agetty --autologin mixtralr --noclear %I \$TERM
 CONF
 
+# ── .xinitrc: startx đọc file này ───────────────────────────────
+cat > /home/mixtralr/.xinitrc << 'XINITRC'
+#!/bin/sh
+exec /usr/bin/start-mixtralr-session
+XINITRC
+chown mixtralr:mixtralr /home/mixtralr/.xinitrc
+chmod 755 /home/mixtralr/.xinitrc
+
 # ── Auto-start X khi login TTY1 ──────────────────────────────────
-cat > /home/mixtralr/.bash_profile << PROF
+cat > /home/mixtralr/.bash_profile << 'PROF'
 export LANG=en_US.UTF-8
-if [ -z "\$DISPLAY" ] && [ "\$(tty)" = "/dev/tty1" ]; then
-    exec startx /usr/bin/start-mixtralr-session -- :0 vt1 \
-        -keeptty -novtswitch 2>/tmp/x-error.log
+if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+    exec startx -- :0 vt1 -keeptty -novtswitch 2>/tmp/x-error.log
 fi
 PROF
 chown mixtralr:mixtralr /home/mixtralr/.bash_profile
 
-# ── Xorg config: KHÔNG tạo xorg.conf, để Xorg tự detect ─────────
-# Lý do: nomodeset trong GRUB tắt KMS, nhưng Driver "modesetting" cần KMS
-# → conflict → Xorg crash "no screens found"
-# Để trống → Xorg tự chọn vesa/fbdev khi nomodeset, hoặc modesetting khi KMS on
+# ── Xorg config tường minh cho VirtualBox (vesa + fbdev fallback) ─
+mkdir -p /etc/X11/xorg.conf.d
+cat > /etc/X11/xorg.conf.d/10-mixtralr.conf << 'XCONF'
+Section "ServerFlags"
+    Option "AutoAddDevices" "true"
+    Option "AllowMouseOpenFail" "true"
+EndSection
+
+Section "Device"
+    Identifier  "MixtralrGPU"
+    Driver      "vesa"
+EndSection
+
+Section "Screen"
+    Identifier  "MixtralrScreen"
+    Device      "MixtralrGPU"
+    DefaultDepth 24
+    SubSection "Display"
+        Depth    24
+        Modes    "1280x720" "1024x768" "800x600"
+    EndSubSection
+EndSection
+
+Section "Monitor"
+    Identifier  "MixtralrMonitor"
+    HorizSync   28-75
+    VertRefresh 43-75
+EndSection
+XCONF
 rm -f /etc/X11/xorg.conf
 
 # Script wrapper để fallback driver nếu cần
 cat > /usr/bin/start-mixtralr-session << 'SESS'
 #!/usr/bin/env bash
+LOG=/tmp/mixtralr-session.log
+exec >> "$LOG" 2>&1
+echo "=== $(date) session start ==="
+
 export DISPLAY="${DISPLAY:-:0}"
 export QT_QPA_PLATFORM=xcb
+export QT_QPA_PLATFORMTHEME=
 export XDG_CURRENT_DESKTOP=Mixtralr
+export QDG_SESSION_TYPE=x11
 export QT_SCALE_FACTOR=1
 export QT_AUTO_SCREEN_SCALE_FACTOR=0
 export LANG=en_US.UTF-8
-export PYTHONPATH="/usr/share/mixtralr/desktop:$PYTHONPATH"
+export PYTHONPATH="/usr/share/mixtralr/desktop"
 
 UID_VAL="$(id -u)"
 export XDG_RUNTIME_DIR="/run/user/${UID_VAL}"
@@ -168,26 +207,63 @@ mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 
 # Chờ X sẵn sàng tối đa 30s
+echo "[*] Waiting for X..."
 for i in $(seq 1 30); do
     xdpyinfo -display "$DISPLAY" >/dev/null 2>&1 && break
     sleep 1
 done
 
-# Nếu X không sẵn sàng thì log lỗi và thoát
 if ! xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
-    echo "[ERROR] X server not ready after 30s" >> /tmp/mixtralr-session.log
-    exit 1
+    echo "[ERROR] X server not ready after 30s — trying fbdev fallback"
+    # Thử khởi động lại X với fbdev
+    Xorg :0 vt1 -keeptty -novtswitch \
+        -config /dev/stdin << 'XFBDEV'
+Section "Device"
+    Identifier "fbdev"
+    Driver "fbdev"
+EndSection
+XFBDEV
+    sleep 3
 fi
 
 xsetroot -solid '#080b14' 2>/dev/null || true
 
-# Launch desktop với dbus, cd vào desktop dir để Python tìm được modules
-exec dbus-launch --exit-with-session \
-    bash -c 'nm-applet 2>/dev/null & cd /usr/share/mixtralr/desktop && exec python3 splash.py 2>>/tmp/mixtralr-desktop.log'
+# dbus session
+if command -v dbus-launch >/dev/null 2>&1; then
+    eval "$(dbus-launch --sh-syntax 2>/dev/null)" || true
+fi
+echo "[*] DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
+
+# Bootstrap user dirs
+/usr/bin/mixtralr-user-bootstrap 2>/dev/null || true
+
+# Launch desktop
+cd /usr/share/mixtralr/desktop
+echo "[*] Starting splash..."
+python3 splash.py
+EXIT_CODE=$?
+echo "[*] splash exited: $EXIT_CODE"
+
+# Fallback nếu splash crash
+if [ "$EXIT_CODE" -ne 0 ]; then
+    echo "[!] Fallback: launching desktop.py directly"
+    python3 desktop.py
+fi
+echo "=== session end ==="
 SESS
 chmod 0755 /usr/bin/start-mixtralr-session
 
 mkdir -p /usr/share/mixtralr/desktop /usr/local/bin
+cp /usr/bin/start-mixtralr-session /usr/share/mixtralr/desktop/ 2>/dev/null || true
+
+# User bootstrap script
+cat > /usr/bin/mixtralr-user-bootstrap << 'BOOT'
+#!/bin/sh
+mkdir -p /home/mixtralr/Desktop /home/mixtralr/.config/mixtralr \
+         /home/mixtralr/Documents /home/mixtralr/Pictures
+chown -R mixtralr:mixtralr /home/mixtralr/ 2>/dev/null || true
+BOOT
+chmod 0755 /usr/bin/mixtralr-user-bootstrap
 
 # Hostname
 echo "mixtralros" > /etc/hostname
@@ -214,12 +290,6 @@ sudo chmod +x \
     "$CHROOT/usr/share/mixtralr/desktop/desktop.py" \
     "$CHROOT/usr/share/mixtralr/desktop/splash.py" 2>/dev/null || true
 
-# ── Copy session file → xsessions (FIX: login loop) ──────────────
-echo "[*] Installing session file..."
-sudo mkdir -p "$CHROOT/usr/share/xsessions"
-sudo cp "$ROOT/configs/mixtralr.desktop" "$CHROOT/usr/share/xsessions/mixtralr.desktop"
-sudo chmod 0644 "$CHROOT/usr/share/xsessions/mixtralr.desktop"
-
 # ── Copy picture (wallpapers) ────────────────────────────────────
 echo "[*] Copying default wallpaper..."
 sudo mkdir -p "$CHROOT/usr/share/mixtralr/picture"
@@ -239,28 +309,20 @@ else
     echo "[!] mixtralr-ui-d.png không tìm thấy trong picture/ – cần thêm file ảnh!"
 fi
 
-# ── Plymouth theme ────────────────────────────────────────────────
-echo "[*] Installing Plymouth theme..."
-sudo mkdir -p "$CHROOT/usr/share/plymouth/themes/mixtralr"
-sudo cp "$ROOT/boot/plymouth-mixtralr.plymouth" \
-    "$CHROOT/usr/share/plymouth/themes/mixtralr/mixtralr.plymouth"
-sudo cp "$ROOT/boot/mixtralr.script" \
-    "$CHROOT/usr/share/plymouth/themes/mixtralr/mixtralr.script"
+# (Plymouth không dùng nữa — đã thay bằng quiet kernel params)
 
-sudo tee "$CHROOT/setup-plymouth.sh" > /dev/null << 'EOF'
-#!/bin/bash
-set -e
-plymouth-set-default-theme -R mixtralr 2>/dev/null || \
-    update-alternatives --install \
-        /usr/share/plymouth/themes/default.plymouth \
-        default.plymouth \
-        /usr/share/plymouth/themes/mixtralr/mixtralr.plymouth 100
-mkdir -p /etc/sysctl.d
-echo "kernel.printk = 3 4 1 3" > /etc/sysctl.d/99-quiet-boot.conf
-EOF
-sudo chmod +x "$CHROOT/setup-plymouth.sh"
-sudo chroot "$CHROOT" /bin/bash /setup-plymouth.sh
-sudo rm -f "$CHROOT/setup-plymouth.sh"
+# Quiet boot — tắt kernel printk spam
+sudo mkdir -p "$CHROOT/etc/sysctl.d"
+echo "kernel.printk = 3 4 1 3" | sudo tee "$CHROOT/etc/sysctl.d/99-quiet-boot.conf" > /dev/null
+
+# live-config: tắt các hook không cần thiết để boot nhanh hơn
+sudo mkdir -p "$CHROOT/etc/live/config.conf.d"
+sudo tee "$CHROOT/etc/live/config.conf.d/mixtralr.conf" > /dev/null << 'LCONF'
+LIVE_CONFIG_NOROOT=false
+LIVE_HOSTNAME=mixtralros
+LIVE_USERNAME=mixtralr
+LIVE_USER_DEFAULT_GROUPS=audio,cdrom,dip,floppy,video,plugdev,netdev,sudo
+LCONF
 
 # ── Initramfs ─────────────────────────────────────────────────────
 echo "[*] Updating initramfs..."
@@ -312,46 +374,59 @@ echo "[*] Creating GRUB config..."
 mkdir -p "$IMAGE/boot/grub"
 
 cat > "$IMAGE/boot/grub/grub.cfg" << 'EOF'
-# MixtralOS GRUB config – Universal (BIOS+UEFI, all VGA)
-set timeout=5
+# MixtralOS GRUB config – Universal (BIOS+UEFI, VirtualBox/VMware/bare metal)
+set timeout=8
 set default=0
-set gfxpayload=keep
 
-set menu_color_normal=black/black
-set menu_color_highlight=white/black
+# Dùng text mode – tránh conflict gfxpayload vs nomodeset trong VM
+set gfxpayload=text
 terminal_output console
+terminal_input console
 
-menuentry "MixtralOS" {
+set menu_color_normal=cyan/black
+set menu_color_highlight=black/cyan
+
+# ── Entry 1: VirtualBox / VMware (mặc định) ───────────────────────
+menuentry "MixtralOS  [VirtualBox / VMware]" {
     linux /vmlinuz boot=live \
-          quiet splash loglevel=0 \
+          quiet loglevel=0 \
           nomodeset \
-          vga=788 \
-          video=800x600 \
+          vga=792 \
           rd.systemd.show_status=false \
           rd.udev.log_level=0 \
           vt.global_cursor_default=0 \
-          plymouth.ignore-serial-consoles \
+          fsck.mode=skip \
+          net.ifnames=0 biosdevname=0 \
+          systemd.show_status=false
+    initrd /initrd
+}
+
+# ── Entry 2: Máy thật có GPU Intel/AMD ───────────────────────────
+menuentry "MixtralOS  [Bare Metal – Intel/AMD GPU]" {
+    linux /vmlinuz boot=live \
+          quiet loglevel=0 \
+          vt.global_cursor_default=0 \
           fsck.mode=skip \
           net.ifnames=0 biosdevname=0
     initrd /initrd
 }
 
-menuentry "MixtralOS (KMS – Intel/AMD GPU)" {
+# ── Entry 3: Safe Mode (FIX: thêm boot=live bị thiếu) ────────────
+menuentry "MixtralOS  [Safe Mode – 800x600 VESA]" {
     linux /vmlinuz boot=live \
-          quiet splash loglevel=0 \
-          rd.systemd.show_status=false \
-          vt.global_cursor_default=0 \
-          fsck.mode=skip
+          nomodeset vga=788 \
+          loglevel=3 \
+          systemd.unit=multi-user.target \
+          net.ifnames=0 biosdevname=0
     initrd /initrd
 }
 
-menuentry "MixtralOS (Safe Mode – 800x600)" {
-    linux /vmlinuz boot=live nomodeset vga=788 video=800x600 loglevel=3
-    initrd /initrd
-}
-
-menuentry "MixtralOS (Recovery Shell)" {
-    linux /vmlinuz boot=live nomodeset loglevel=3 systemd.unit=rescue.target
+# ── Entry 4: Recovery Shell ───────────────────────────────────────
+menuentry "MixtralOS  [Recovery Shell]" {
+    linux /vmlinuz boot=live \
+          nomodeset loglevel=3 \
+          systemd.unit=rescue.target \
+          net.ifnames=0 biosdevname=0
     initrd /initrd
 }
 EOF
